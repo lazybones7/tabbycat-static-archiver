@@ -41,6 +41,34 @@ with st.form("archive_form"):
             "genuinely has more than 20 rounds. Else leave it at 20"
         ),
     )
+    include_api = st.checkbox(
+        "Include public API data (recommended)",
+        value=False,
+        help=(
+            "Also saves the tournament's public Tabbycat API (/api/v1/...) as static "
+            "files, so tools that read the API, like DebateData, work on the archive. "
+            "Only works if the API is turned on for the original site."
+        ),
+    )
+    archive_url = st.text_input(
+        "Archive address (only used with API data)",
+        placeholder="https://nluo-intras.vercel.app",
+        help=(
+            "Where you'll host the archive, e.g. the Vercel subdomain you plan to use. "
+            "API data links to itself with full addresses, and some tools need those. "
+            "Left blank, the links are written as /api/... without a domain."
+        ),
+    )
+    slow_mode = st.checkbox(
+        "Slow mode",
+        value=False,
+        help=(
+            "For tournament sites on small or free-tier hosting that time out "
+            "when hit quickly. Waits 2s between requests, allows much longer "
+            "timeouts, and retries failed pages a few times. Expect a typical "
+            "tournament to take 10-20 minutes longer."
+        ),
+    )
     submitted = st.form_submit_button("Start archiving", type="primary")
 
 log_box = st.empty()
@@ -77,7 +105,7 @@ if submitted:
         status_box.info("Archiving in progress, this can take a few minutes for larger tournaments...")
 
         try:
-            zip_path = asyncio.run(
+            result = asyncio.run(
                 core.run_archive_async(
                     base_url=base_url,
                     slug=slug,
@@ -85,9 +113,27 @@ if submitted:
                     out_dir=str(work_dir),
                     zip_base_path=zip_base_path,
                     log=log,
+                    slow_mode=slow_mode,
+                    include_api=include_api,
+                    archive_url=archive_url.strip(),
                 )
             )
-            status_box.success("Done! Your archive is ready below.")
+            zip_path = result.zip_path
+            if not result.missing:
+                status_box.success("Done! Every page was saved. Your archive is ready below.")
+            else:
+                n = len(result.missing)
+                hint = "" if slow_mode else " Try again with **Slow mode** turned on."
+                status_box.warning(
+                    f"Done, but **{n} item{'s' if n != 1 else ''} could not be saved** "
+                    f"even after retrying, so the archive is incomplete.{hint} "
+                    "The list is below."
+                )
+                with st.expander(f"Missing from the archive ({n})", expanded=True):
+                    st.code(
+                        "\n".join(f"[{m['kind']}] {m['url']}  ({m['error']})" for m in result.missing),
+                        language=None,
+                    )
             with open(zip_path, "rb") as f:
                 st.download_button(
                     label="⬇️ Download archive (.zip)",
