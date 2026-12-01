@@ -10,10 +10,28 @@ The only real changes from the notebook:
   - normalize_base_url() is new: strips a trailing slash if present, so
     the app accepts the URL with or without one (the notebook only ever
     accepted it without).
+
+Additions since the notebook port:
+  - FetchPolicy / slow mode: throttling, longer timeouts and retries for
+    slow hosts.
+  - Failure tracking: non-404 failures are recorded on cfg.failed, retried
+    once more at the end of the run, and whatever is still missing is
+    reported back (ArchiveResult.missing). Rendered-page failures no longer
+    abort the run.
+  - trim_footers(): strips the "runs on Tabbycat" / donation / app / org
+    blurbs and the Language picker from the footer (other links stay),
+    and adds a "Static archive of ..." note in their place.
+  - mirror_api() / finalize_api(): saves the public REST API as static JSON
+    under _api/, with a vercel.json so /api/v1/... URLs still resolve (for
+    tools like DebateData that read the API rather than the HTML).
 """
 
+import asyncio
+import datetime
+import json
 import re
 import shutil
+import time
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -33,8 +51,69 @@ def normalize_base_url(base_url: str) -> str:
     return base_url.strip().rstrip("/")
 
 
+class FetchPolicy:
+    """How hard we're allowed to hit the tournament server.
+
+    Normal mode keeps the original behaviour: no pause between requests,
+    30s timeout, a single attempt. Slow mode is for underpowered hosts
+    (e.g. a self-hosted Tabbycat on a free Supabase/Render tier) that time
+    out or drop requests when hit back-to-back: it spaces requests out,
+    waits much longer for each response, and retries transient failures
+    (timeouts, connection errors, 429, 5xx) with an increasing backoff.
+    A 404 is never retried -- that's how missing rounds/optional pages
+    are detected, and retrying them would only waste time.
+    """
+
+    def __init__(self, slow_mode: bool = False):
+        self.slow_mode = slow_mode
+        if slow_mode:
+            self.delay_between_requests = 2.0   # seconds between any two requests
+            self.request_timeout = 90           # seconds, plain HTTP fetches
+            self.page_timeout_ms = 180_000      # Playwright page.goto timeout
+            self.settle_ms = 4000               # wait after load for Vue to finish
+            self.max_attempts = 4               # 1 try + 3 retries
+            self.backoff_base = 5.0             # 5s, 10s, 20s between retries
+            self.retry_pass_pause = 60.0        # pause before end-of-run retry pass
+        else:
+            self.delay_between_requests = 0.0
+            self.request_timeout = 30
+            self.page_timeout_ms = 60_000
+            self.settle_ms = 1500
+            self.max_attempts = 1
+            self.backoff_base = 0.0
+            self.retry_pass_pause = 30.0
+        self._last_request_at = 0.0
+
+    def wait_turn(self):
+        """Block until delay_between_requests has passed since the last request."""
+        if self.delay_between_requests <= 0:
+            return
+        elapsed = time.monotonic() - self._last_request_at
+        if elapsed < self.delay_between_requests:
+            time.sleep(self.delay_between_requests - elapsed)
+        self._last_request_at = time.monotonic()
+
+    async def wait_turn_async(self):
+        if self.delay_between_requests <= 0:
+            return
+        elapsed = time.monotonic() - self._last_request_at
+        if elapsed < self.delay_between_requests:
+            await asyncio.sleep(self.delay_between_requests - elapsed)
+        self._last_request_at = time.monotonic()
+
+    def backoff(self, attempt: int) -> float:
+        """Seconds to wait before retry number `attempt` (1-based)."""
+        return self.backoff_base * (2 ** (attempt - 1))
+
+
+DEFAULT_POLICY = FetchPolicy(slow_mode=False)
+RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+
+
 class ArchiveConfig:
-    def __init__(self, base_url: str, slug: str, num_rounds: int, out_dir: str):
+    def __init__(self, base_url: str, slug: str, num_rounds: int, out_dir: str,
+                 slow_mode: bool = False):
+        self.policy = FetchPolicy(slow_mode=slow_mode)
         self.base_url = normalize_base_url(base_url)
         self.slug = slug.strip().strip("/")
         # Notebook used `list(range(1, ROUNDS))`. Here num_rounds is the
@@ -46,27 +125,72 @@ class ArchiveConfig:
         self.tourn_prefix = f"/{self.slug}"
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
+        # url -> {"path": Path, "kind": "page"|"vue"|"static", "error": str}
+        # Anything that failed for a reason other than a 404. Entries are
+        # removed again if a later retry succeeds, so whatever is left at the
+        # end is genuinely missing from the archive.
+        self.failed = {}
+        # Extra (participant/scoresheet/break) paths already attempted.
+        # Persisted on cfg so the post-retry rediscovery pass doesn't
+        # re-fetch everything.
+        self.extra_attempted = set()
+        self.api_attempted = set()
 
 
 def _noop_log(msg: str):
     pass
 
 
+def _record_failure(failures, url, out_path, kind, error):
+    if failures is not None:
+        failures[url] = {"path": Path(out_path), "kind": kind, "error": str(error)}
+
+
+def _clear_failure(failures, url):
+    if failures is not None:
+        failures.pop(url, None)
+
+
 # --------------------------------------------------------------------------
 # Step 1 — Mirror Django server-rendered pages
 # --------------------------------------------------------------------------
 
-def fetch_and_save(url, out_path, log=_noop_log):
-    """GET a URL and save the response body to out_path (creating dirs as needed)."""
-    try:
-        r = requests.get(url, timeout=30)
-        r.raise_for_status()
-    except Exception as e:
-        log(f"  FAILED {url}: {e}")
-        return None
+def fetch_and_save(url, out_path, log=_noop_log, policy: FetchPolicy = None,
+                   failures=None, kind="page", headers=None, skip_statuses=(404,)):
+    """GET a URL and save the response body to out_path (creating dirs as needed).
+    Retries transient failures according to `policy` (none in normal mode).
+    Non-404 failures are recorded in `failures` so they can be retried at the
+    end of the run; a 404 just means the page doesn't exist and isn't recorded.
+    `skip_statuses` widens that (the API answers 401/403 for data that isn't
+    public, which is expected, not a failure)."""
+    policy = policy or DEFAULT_POLICY
+    r = None
+    for attempt in range(1, policy.max_attempts + 1):
+        policy.wait_turn()
+        try:
+            r = requests.get(url, timeout=policy.request_timeout, headers=headers)
+            if r.status_code in RETRYABLE_STATUS and attempt < policy.max_attempts:
+                raise requests.HTTPError(f"{r.status_code} (retryable)", response=r)
+            r.raise_for_status()
+            break
+        except Exception as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            retryable = status is None or status in RETRYABLE_STATUS
+            if retryable and attempt < policy.max_attempts:
+                wait = policy.backoff(attempt)
+                log(f"  retry {attempt}/{policy.max_attempts - 1} for {url} in {wait:.0f}s ({e})")
+                time.sleep(wait)
+                continue
+            if status in skip_statuses:
+                log(f"  {'not found' if status == 404 else 'not public'} ({status}), skipping {url}")
+            else:
+                log(f"  FAILED {url}: {e}")
+                _record_failure(failures, url, out_path, kind, e)
+            return None
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(r.content)
+    _clear_failure(failures, url)
     log(f"  saved {url} -> {out_path}")
     return r.text
 
@@ -85,9 +209,9 @@ def build_django_pages(cfg: ArchiveConfig):
         # itself a plain Django page, distinct from the per-round pages below.
         f"{TOURN_URL}/results/": OUT / "results" / "index.html",
         # Pre-Allocated Sides, Check-Ins, and Schedule are all optional Tabbycat
-        # features -- most tournaments don't enable them, so these fail
-        # gracefully (fetch_and_save logs FAILED and moves on) for any
-        # tournament that doesn't have them.
+        # features -- most tournaments don't enable them, so these 404 and
+        # are skipped (not counted as failures) for any tournament that
+        # doesn't have them.
         f"{TOURN_URL}/draw/sides/": OUT / "draw" / "sides" / "index.html",
         f"{TOURN_URL}/checkins/status/people/": OUT / "checkins" / "status" / "people" / "index.html",
         f"{TOURN_URL}/schedule/": OUT / "schedule" / "index.html",
@@ -103,7 +227,7 @@ def mirror_django_pages(cfg: ArchiveConfig, log=_noop_log):
     django_pages = build_django_pages(cfg)
     log("Mirroring Django pages...")
     for url, path in django_pages.items():
-        fetch_and_save(url, path, log=log)
+        fetch_and_save(url, path, log=log, policy=cfg.policy, failures=cfg.failed)
     return django_pages
 
 
@@ -355,9 +479,23 @@ async def capture_diversity_tooltips_from_data(page, log=_noop_log):
     log(f"    captured content for {result['data_count']}/{result['data_count']} hover elements (direct data extraction)")
 
 
-async def snapshot_vue_page(page, url, log=_noop_log):
-    await page.goto(url, wait_until="networkidle", timeout=60000)
-    await page.wait_for_timeout(1500)
+class PageNotFound(Exception):
+    pass
+
+
+class RetryablePageError(Exception):
+    pass
+
+
+async def snapshot_vue_page(page, url, log=_noop_log, policy: FetchPolicy = None):
+    policy = policy or DEFAULT_POLICY
+    response = await page.goto(url, wait_until="networkidle", timeout=policy.page_timeout_ms)
+    if response is not None:
+        if response.status == 404:
+            raise PageNotFound(url)
+        if response.status >= 400:
+            raise RetryablePageError(f"HTTP {response.status}")
+    await page.wait_for_timeout(policy.settle_ms)
 
     if "/tab/diversity" in url:
         await capture_diversity_tooltips_from_data(page, log=log)
@@ -367,16 +505,45 @@ async def snapshot_vue_page(page, url, log=_noop_log):
     return await page.content()
 
 
-async def run_vue_capture(vue_pages, log=_noop_log):
+async def run_vue_capture(vue_pages, log=_noop_log, policy: FetchPolicy = None, failures=None):
+    """Render each page in Chromium and save it. A page that fails is logged,
+    recorded in `failures`, and skipped -- it never aborts the whole run."""
+    policy = policy or DEFAULT_POLICY
     results = {}
     async with async_playwright() as p:
         browser = await p.chromium.launch()
         page = await browser.new_page()
         for url, out_path in vue_pages.items():
             log(f"Rendering {url}")
-            html = await snapshot_vue_page(page, url, log=log)
+            html = None
+            for attempt in range(1, policy.max_attempts + 1):
+                await policy.wait_turn_async()
+                try:
+                    html = await snapshot_vue_page(page, url, log=log, policy=policy)
+                    break
+                except PageNotFound:
+                    log(f"  not found (404), skipping {url}")
+                    break
+                except Exception as e:
+                    if attempt < policy.max_attempts:
+                        wait = policy.backoff(attempt)
+                        log(f"  retry {attempt}/{policy.max_attempts - 1} for {url} in {wait:.0f}s ({e})")
+                        await asyncio.sleep(wait)
+                        continue
+                    log(f"  FAILED {url}: {e}")
+                    _record_failure(failures, url, out_path, "vue", e)
+                    # A timed-out page can leave the tab in a bad state;
+                    # start the next page on a fresh one.
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+                    page = await browser.new_page()
+            if html is None:
+                continue
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(html, encoding="utf-8")
+            _clear_failure(failures, url)
             results[url] = html
             log(f"  saved -> {out_path}")
         await browser.close()
@@ -385,7 +552,7 @@ async def run_vue_capture(vue_pages, log=_noop_log):
 
 async def mirror_vue_pages(cfg: ArchiveConfig, log=_noop_log):
     vue_pages = build_vue_pages(cfg, log=log)
-    vue_html_by_url = await run_vue_capture(vue_pages, log=log)
+    vue_html_by_url = await run_vue_capture(vue_pages, log=log, policy=cfg.policy, failures=cfg.failed)
     return vue_pages, vue_html_by_url
 
 
@@ -429,36 +596,245 @@ def find_extra_links(html: str) -> set:
     return found
 
 
-def mirror_extra_pages(cfg: ArchiveConfig, vue_html_by_url, log=_noop_log):
+def mirror_extra_pages(cfg: ArchiveConfig, vue_html_by_url=None, log=_noop_log):
+    """Crawl participant records, scoresheets and break pages linked from what
+    we already have. Safe to call again later (e.g. after failed pages were
+    recovered): paths already attempted are tracked on cfg and skipped.
+    Pages that fail are recorded in cfg.failed for the end-of-run retry, not
+    silently treated as done."""
     OUT = cfg.out
     TOURN_URL = cfg.tourn_url
 
     def extra_page_out_path(path: str) -> Path:
         return OUT / path.strip("/") / "index.html"
 
-    fetched_paths = set()
+    attempted = cfg.extra_attempted
+    saved_count = 0
     round_num = 0
     while True:
         round_num += 1
         found_paths = set()
 
-        for url, html in vue_html_by_url.items():
+        for url, html in (vue_html_by_url or {}).items():
             found_paths |= find_extra_links(html)
         for html_path in OUT.rglob("*.html"):
             found_paths |= find_extra_links(html_path.read_text(encoding="utf-8"))
 
-        new_paths = found_paths - fetched_paths
+        new_paths = found_paths - attempted
         if not new_paths:
             log(f"Pass {round_num}: nothing new, stopping.")
             break
 
         log(f"Pass {round_num}: {len(new_paths)} new pages discovered")
         for path in sorted(new_paths):
-            fetch_and_save(f"{TOURN_URL}{path}", extra_page_out_path(path), log=log)
-            fetched_paths.add(path)
+            # Marked as attempted either way so this crawl loop terminates;
+            # failures live on in cfg.failed and get their own retry later.
+            attempted.add(path)
+            if fetch_and_save(f"{TOURN_URL}{path}", extra_page_out_path(path), log=log,
+                              policy=cfg.policy, failures=cfg.failed) is not None:
+                saved_count += 1
 
-    log(f"Total extra pages mirrored: {len(fetched_paths)}")
-    return fetched_paths
+    log(f"Extra pages mirrored this crawl: {saved_count}")
+    return attempted
+
+
+# --------------------------------------------------------------------------
+# Step 3b — Retry anything that failed, after giving the server a breather
+# --------------------------------------------------------------------------
+
+def _failed_of_kinds(cfg: ArchiveConfig, kinds):
+    return {u: info for u, info in cfg.failed.items() if info["kind"] in kinds}
+
+
+async def retry_failed(cfg: ArchiveConfig, kinds, log=_noop_log) -> int:
+    """One more go at every failed item of the given kinds, after a pause.
+    Returns how many were recovered."""
+    pending = _failed_of_kinds(cfg, kinds)
+    if not pending:
+        return 0
+    pause = cfg.policy.retry_pass_pause
+    log(f"{len(pending)} item(s) failed earlier. Pausing {pause:.0f}s to let the server recover, then retrying...")
+    await asyncio.sleep(pause)
+
+    vue_pending = {u: info["path"] for u, info in pending.items() if info["kind"] == "vue"}
+    for url, info in pending.items():
+        if info["kind"] == "vue":
+            continue
+        extra = API_FETCH_KWARGS if info["kind"] == "api" else {}
+        fetch_and_save(url, info["path"], log=log, policy=cfg.policy,
+                       failures=cfg.failed, kind=info["kind"], **extra)
+    if vue_pending:
+        await run_vue_capture(vue_pending, log=log, policy=cfg.policy, failures=cfg.failed)
+
+    recovered = len(pending) - len(_failed_of_kinds(cfg, kinds))
+    log(f"Retry pass recovered {recovered}/{len(pending)}")
+    return recovered
+
+
+# --------------------------------------------------------------------------
+# Step 3c — Mirror the public REST API (/api/v1/...) as static JSON
+# --------------------------------------------------------------------------
+#
+# Tools like DebateData read a tournament through Tabbycat's public API
+# rather than its HTML. Every public GET endpoint for this tournament is
+# saved as   _api/<path after /api>/index.json   and the archive ships a
+# vercel.json that rewrites  /api/<path>  ->  /_api/<path>/index.json, so the
+# same URLs keep working on the static copy. (Not stored under api/ because
+# Vercel treats that folder specially, for serverless functions.)
+#
+# The API's JSON is full of absolute links back to the original host
+# ("url": "https://site/api/v1/tournaments/x/teams/5", "_links": {...}).
+# Those are rewritten to the archive's address if one was given, else made
+# root-relative ("/api/v1/..."), so nothing points back at the original site.
+
+API_DIR = "_api"
+API_FETCH_KWARGS = {
+    "headers": {"Accept": "application/json"},
+    # 401/403: hidden from the public by tournament settings. 405: write-only
+    # endpoint (e.g. generate-draw). Neither is a failure.
+    "skip_statuses": (401, 403, 404, 405),
+}
+
+# Endpoints that exist but aren't linked from any other API response.
+API_DERIVED_ENDPOINTS = [
+    (re.compile(r"/rounds/\d+$"), ["/pairings"]),
+    (re.compile(r"/pairings/\d+$"), ["/ballots"]),
+    (re.compile(r"/break-categories/\d+$"), ["/break", "/eligibility"]),
+    (re.compile(r"/speaker-categories/\d+$"), ["/eligibility"]),
+]
+
+
+def api_tourn_url(cfg: ArchiveConfig) -> str:
+    return f"{cfg.base_url}/api/v1/tournaments/{cfg.slug}"
+
+
+def api_out_path(cfg: ArchiveConfig, url: str) -> Path:
+    rel = url[len(cfg.base_url) + len("/api"):].strip("/")
+    return cfg.out / API_DIR / rel / "index.json" if rel else cfg.out / API_DIR / "index.json"
+
+
+def _normalize_api_url(cfg: ArchiveConfig, s: str):
+    """Return the canonical form of an API URL we should mirror, or None."""
+    if not isinstance(s, str) or not s.startswith(cfg.base_url + "/api"):
+        return None
+    s = s.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    roots = {f"{cfg.base_url}/api", f"{cfg.base_url}/api/v1", f"{cfg.base_url}/api/v1/tournaments"}
+    tourn = api_tourn_url(cfg)
+    if s in roots or s == tourn or s.startswith(tourn + "/"):
+        return s
+    return None   # other tournaments on the same site, /api/schema, etc.
+
+
+def _walk_json_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _walk_json_strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk_json_strings(v)
+
+
+def _api_links_in(cfg: ArchiveConfig, data) -> set:
+    found = set()
+    for s in _walk_json_strings(data):
+        u = _normalize_api_url(cfg, s)
+        if u:
+            found.add(u)
+    for u in list(found):
+        for pattern, suffixes in API_DERIVED_ENDPOINTS:
+            if pattern.search(u):
+                found.update(u + sfx for sfx in suffixes)
+    return found
+
+
+def mirror_api(cfg: ArchiveConfig, log=_noop_log) -> int:
+    """Crawl the tournament's public API, following links between endpoints.
+    Safe to call again after a retry pass: already-attempted URLs are skipped."""
+    attempted = cfg.api_attempted
+    tourn = api_tourn_url(cfg)
+
+    if tourn not in attempted:
+        log("Mirroring public API...")
+        attempted.add(tourn)
+        fetch_and_save(tourn, api_out_path(cfg, tourn), log=log, policy=cfg.policy,
+                       failures=cfg.failed, kind="api", **API_FETCH_KWARGS)
+    # Is the API on, and is this tournament visible through it?
+    if not api_out_path(cfg, tourn).exists():
+        if tourn not in cfg.failed:
+            log("  The API is turned off or not public on this site, so there's nothing to mirror "
+                "(tools that read the API, like DebateData, can't use the original site either).")
+        return 0
+    seeds = {f"{cfg.base_url}/api", f"{cfg.base_url}/api/v1", f"{cfg.base_url}/api/v1/tournaments",
+             # Standings aren't linked from anywhere else.
+             f"{tourn}/teams/standings", f"{tourn}/speakers/standings",
+             f"{tourn}/speakers/standings/replies", f"{tourn}/adjudicators/standings"}
+
+    api_root = cfg.out / API_DIR
+    saved = 0
+    pass_num = 0
+    while True:
+        pass_num += 1
+        found = set(seeds)
+        seeds = set()
+        for json_path in api_root.rglob("index.json"):
+            try:
+                found |= _api_links_in(cfg, json.loads(json_path.read_text(encoding="utf-8")))
+            except ValueError:
+                continue
+        new = found - attempted
+        if not new:
+            break
+        log(f"API pass {pass_num}: {len(new)} new endpoint(s)")
+        for url in sorted(new):
+            attempted.add(url)
+            if fetch_and_save(url, api_out_path(cfg, url), log=log, policy=cfg.policy,
+                              failures=cfg.failed, kind="api", **API_FETCH_KWARGS) is not None:
+                saved += 1
+    log(f"API endpoints mirrored this crawl: {saved}")
+    return saved
+
+
+def finalize_api(cfg: ArchiveConfig, archive_url: str = "", log=_noop_log):
+    """Point every API link at the archive instead of the original site, keep
+    only this tournament in the tournaments list, and write vercel.json."""
+    api_root = cfg.out / API_DIR
+    if not api_root.exists():
+        return
+    target = normalize_base_url(archive_url) if archive_url else ""
+    old_prefix = cfg.base_url + "/"
+    for json_path in api_root.rglob("index.json"):
+        text = json_path.read_text(encoding="utf-8")
+        new_text = text.replace(old_prefix, target + "/")
+        if json_path == api_root / "v1" / "tournaments" / "index.json":
+            try:
+                data = json.loads(new_text)
+                if isinstance(data, list):
+                    data = [t for t in data if isinstance(t, dict) and t.get("slug") == cfg.slug]
+                    new_text = json.dumps(data, ensure_ascii=False)
+            except ValueError:
+                pass
+        if new_text != text:
+            json_path.write_text(new_text, encoding="utf-8")
+
+    vercel = {
+        "rewrites": [
+            {"source": "/api", "destination": f"/{API_DIR}/index.json"},
+            {"source": "/api/:path*", "destination": f"/{API_DIR}/:path*/index.json"},
+        ],
+        # Lets browser-based tools read the API cross-origin, as they can on
+        # a live Tabbycat site.
+        "headers": [
+            {"source": "/api", "headers": [{"key": "Access-Control-Allow-Origin", "value": "*"}]},
+            {"source": "/api/(.*)", "headers": [{"key": "Access-Control-Allow-Origin", "value": "*"}]},
+        ],
+    }
+    (cfg.out / "vercel.json").write_text(json.dumps(vercel, indent=2), encoding="utf-8")
+    where = target or "root-relative paths (/api/...)"
+    log(f"API links rewritten to {where}; wrote vercel.json routing /api/... to the saved JSON")
+    if not target:
+        log("  Tip: fill in 'Archive address' so API links are full URLs; some tools need those.")
 
 
 # --------------------------------------------------------------------------
@@ -482,7 +858,8 @@ def make_rewrite_context(cfg: ArchiveConfig):
         ctx["downloaded_static"].add(static_path)
         url = urljoin(cfg.base_url, static_path)
         out_path = cfg.out / static_path.lstrip("/")
-        fetch_and_save(url, out_path, log=log)
+        fetch_and_save(url, out_path, log=log, policy=cfg.policy,
+                       failures=cfg.failed, kind="static")
 
     ctx["download_static_asset"] = download_static_asset
     return ctx
@@ -778,6 +1155,111 @@ def remove_login_links(cfg: ArchiveConfig, log=_noop_log):
 
 
 # --------------------------------------------------------------------------
+# Step 4d — Remove the Tabbycat site footer
+# --------------------------------------------------------------------------
+
+def _col_ancestor(el, stop):
+    """Nearest ancestor <div> with a Bootstrap col* class, not going past `stop`."""
+    for parent in el.parents:
+        if parent is stop:
+            return None
+        if parent.name == "div" and any(c == "col" or c.startswith("col-") for c in parent.get("class", [])):
+            return parent
+    return None
+
+
+TOURNAMENT_NAME_RE = re.compile(r"^(.*?)\s+runs on Tabbycat\b", re.I)
+
+
+def trim_footers(cfg: ArchiveConfig, log=_noop_log):
+    """Tabbycat's footer (<footer class="footer">, from footer.html) has three
+    text columns, each an <h6> heading + <p>:
+      - "<tournament> runs on Tabbycat <version>" + donation suggestion
+      - "Still timing debates with the stopwatch app?" (Timekept/Debatekeeper)
+      - "Our Organisation" (Tabbycat Debate Association)
+    and below them a link row: Language, GitHub, Documentation, Support,
+    Facebook, Set Up A Copy.
+
+    The text columns make the archive look like a live Tabbycat site, so
+    they go. The Language link and its modal also go: switching language
+    POSTs to the server, which can't work on a static copy. The remaining
+    links (GitHub, Documentation, Support, Facebook, Set Up A Copy) stay."""
+    blurbs_removed = 0
+    lang_removed = 0
+    pages_changed = 0
+    today = datetime.date.today()
+    date_str = f"{today.day} {today:%b %Y}"   # e.g. "1 Dec 2026"
+    tournament_name = None
+    for html_path in cfg.out.rglob("*.html"):
+        html = html_path.read_text(encoding="utf-8")
+        if "<footer" not in html and "setLanguageModal" not in html:
+            continue
+        soup = BeautifulSoup(html, "html.parser")
+        changed = False
+
+        for footer in soup.find_all("footer", class_="footer"):
+            # Grab the tournament name from "<name> runs on Tabbycat <ver>"
+            # before that heading is removed.
+            for h6 in footer.find_all("h6"):
+                m = TOURNAMENT_NAME_RE.match(h6.get_text(" ", strip=True))
+                if m and m.group(1).strip():
+                    tournament_name = m.group(1).strip()
+                    break
+
+            # The three text columns: each is the col* div around an <h6>.
+            for h6 in footer.find_all("h6"):
+                if h6.decomposed:
+                    continue
+                col = _col_ancestor(h6, footer)
+                if col is not None:
+                    col.decompose()
+                else:
+                    # Unexpected markup: drop the heading and its paragraph.
+                    p = h6.find_next_sibling("p")
+                    if p is not None:
+                        p.decompose()
+                    h6.decompose()
+                blurbs_removed += 1
+                changed = True
+            # The full-width row-break spacer that sat between the text
+            # columns and the link row is now pointless.
+            for spacer in footer.find_all("div", class_="w-100"):
+                if not spacer.get_text(strip=True):
+                    spacer.decompose()
+
+            # In place of the removed text: a one-line note saying what this is.
+            if not footer.find(attrs={"data-archive-note": "1"}):
+                note = soup.new_tag("p", attrs={
+                    "data-archive-note": "1",
+                    "class": "text-muted small text-center mt-3 mb-0",
+                })
+                name = tournament_name or cfg.slug
+                note.string = f"Static archive of {name}, saved from Tabbycat on {date_str}. Results are final."
+                (footer.find("div", class_="container-fluid") or footer).insert(0, note)
+                changed = True
+
+        # Language link (a nav item that opens #setLanguageModal) + the modal.
+        for a in soup.find_all("a", attrs={"data-target": "#setLanguageModal"}):
+            if a.decomposed:
+                continue
+            (a.find_parent("li") or a).decompose()
+            lang_removed += 1
+            changed = True
+        for modal in soup.find_all(id="setLanguageModal"):
+            if not modal.decomposed:
+                modal.decompose()
+                changed = True
+
+        if changed:
+            pages_changed += 1
+            html_path.write_text(str(soup), encoding="utf-8")
+    log(f"Trimmed footer on {pages_changed} page(s): removed {blurbs_removed} "
+        f"text block(s) and {lang_removed} Language link(s); GitHub/Docs/Support/"
+        f"Facebook/Set Up A Copy links kept")
+    return pages_changed
+
+
+# --------------------------------------------------------------------------
 # Step 5 — Sanity check
 # --------------------------------------------------------------------------
 
@@ -813,11 +1295,37 @@ def zip_archive(cfg: ArchiveConfig, zip_base_path: str, log=_noop_log) -> str:
 # Orchestration — mirrors the notebook's cell run order top to bottom
 # --------------------------------------------------------------------------
 
-async def run_archive_async(base_url, slug, num_rounds, out_dir, zip_base_path, log=_noop_log):
-    cfg = ArchiveConfig(base_url, slug, num_rounds, out_dir)
+class ArchiveResult:
+    def __init__(self, zip_path: str, missing: list):
+        self.zip_path = zip_path
+        # list of {"url", "kind", "error"} for everything still missing
+        self.missing = missing
+
+
+def summarize_missing(cfg: ArchiveConfig, log=_noop_log) -> list:
+    missing = [
+        {"url": u, "kind": info["kind"], "error": info["error"]}
+        for u, info in sorted(cfg.failed.items())
+    ]
+    if not missing:
+        log("Archive complete: every page and asset was saved.")
+        return missing
+    log(f"WARNING: {len(missing)} item(s) could not be saved and are missing from the archive:")
+    for m in missing:
+        log(f"  MISSING [{m['kind']}] {m['url']} ({m['error']})")
+    return missing
+
+
+async def run_archive_async(base_url, slug, num_rounds, out_dir, zip_base_path,
+                            log=_noop_log, slow_mode=False, include_api=False,
+                            archive_url="") -> ArchiveResult:
+    cfg = ArchiveConfig(base_url, slug, num_rounds, out_dir, slow_mode=slow_mode)
 
     log(f"Archiving: {cfg.tourn_url}")
     log(f"Output dir: {cfg.out}")
+    if slow_mode:
+        log(f"Slow mode ON: {cfg.policy.delay_between_requests:.0f}s between requests, "
+            f"{cfg.policy.request_timeout}s timeout, up to {cfg.policy.max_attempts - 1} retries per page")
 
     mirror_django_pages(cfg, log=log)
 
@@ -825,14 +1333,36 @@ async def run_archive_async(base_url, slug, num_rounds, out_dir, zip_base_path, 
 
     mirror_extra_pages(cfg, vue_html_by_url, log=log)
 
+    if include_api:
+        mirror_api(cfg, log=log)
+
+    # Retry failed pages before rewriting, so recovered pages get rewritten
+    # like everything else. Recovered pages may link to pages we've never
+    # seen, so crawl once more afterwards.
+    if await retry_failed(cfg, {"page", "vue", "api"}, log=log):
+        log("Re-scanning recovered pages for new links...")
+        mirror_extra_pages(cfg, log=log)
+        if include_api:
+            mirror_api(cfg, log=log)
+
     ctx = make_rewrite_context(cfg)
     rewrite_all_html(cfg, ctx, log=log)
     rewrite_all_css(cfg, ctx, log=log)
 
+    # Static assets are only discovered during rewriting, so they get their
+    # own retry pass. A recovered CSS file may reference further assets
+    # (fonts, images), so it's re-processed too.
+    if await retry_failed(cfg, {"static"}, log=log):
+        rewrite_all_css(cfg, ctx, log=log)
+
     inject_all_shims(cfg, log=log)
     remove_login_links(cfg, log=log)
+    trim_footers(cfg, log=log)
+    if include_api:
+        finalize_api(cfg, archive_url, log=log)
 
     sanity_check(cfg, log=log)
+    missing = summarize_missing(cfg, log=log)
 
     zip_path = zip_archive(cfg, zip_base_path, log=log)
-    return zip_path
+    return ArchiveResult(zip_path, missing)
